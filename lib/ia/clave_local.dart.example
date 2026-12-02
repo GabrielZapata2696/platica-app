@@ -1,0 +1,3 @@
+/// Copia este archivo a clave_local.dart (excluido de git) y pon tu clave de Gemini.
+/// Si queda vacía, pégala en la pantalla Cuenta de la app.
+const claveLocal = '';
