@@ -22,3 +22,7 @@ int? parsearCentavos(String s) {
 
 /// Centavos de USD → pesos COP enteros con la tasa dada.
 int aCop(int centavosUsd, double tasa) => (centavosUsd * tasa / 100).round();
+
+/// Monto como lo escribe el usuario en un campo: COP `12500`, USD `20,50`.
+String montoATexto(int monto, String moneda) =>
+    moneda == 'USD' ? '${monto ~/ 100},${(monto % 100).toString().padLeft(2, '0')}' : '$monto';

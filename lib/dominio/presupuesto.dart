@@ -7,6 +7,9 @@ class EstadoTope {
   final int tope;
 
   bool get excedido => gastado > tope;
+
+  /// Desde 80% del tope y sin pasarse.
+  bool get cerca => !excedido && gastado * 100 >= tope * 80;
   int get exceso => excedido ? gastado - tope : 0;
   int get restante => excedido ? 0 : tope - gastado;
 

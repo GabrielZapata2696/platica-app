@@ -39,7 +39,15 @@ const coloresCategoria = [
   0xFFC2477F,
   0xFF7B5CD6,
   0xFF7A7A7A,
-  0xFF1F8A70,
+  0xFFD4A017,
   0xFFB5651D,
   0xFF2AA7B8,
 ];
+
+/// Color de categoría legible en el brillo actual: en oscuro se aclara.
+Color colorCategoria(int argb, Brightness brillo) {
+  final c = Color(argb);
+  if (brillo == Brightness.light) return c;
+  final h = HSLColor.fromColor(c);
+  return h.withLightness(h.lightness.clamp(0.6, 0.8)).toColor();
+}

@@ -1,27 +1,50 @@
 import 'package:drift/drift.dart' show Value;
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'package:intl/intl.dart';
 
 import '../data/db.dart';
+import '../data/repositorio.dart';
 import '../data/tasa.dart';
+import '../dominio/fechas.dart';
 import '../dominio/moneda.dart';
 import '../ia/extraer_gastos.dart';
+import '../tema/espacio.dart';
+import '../tema/tema.dart';
+import '../util/haptica.dart';
+import '../widgets/campo_monto.dart';
+import '../widgets/hoja.dart';
+import '../widgets/icono_categoria.dart';
+import '../widgets/selector_categoria.dart';
 
 /// Revisión de lo que entendió la IA: nada se guarda hasta confirmar aquí.
 Future<void> abrirRevision(
-        BuildContext context, List<MovimientoPropuesto> items, List<Categoria> categorias) =>
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      builder: (_) => _Revision(items: items, categorias: categorias),
-    );
+    BuildContext context, List<MovimientoPropuesto> items, List<Categoria> categorias) {
+  // El messenger se toma antes de abrir: la hoja se cierra antes del SnackBar.
+  final messenger = ScaffoldMessenger.of(context);
+  return showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    builder: (_) => DraggableScrollableSheet(
+      expand: false,
+      initialChildSize: 0.85,
+      minChildSize: 0.5,
+      builder: (_, scroll) => _Revision(
+          items: items, categorias: categorias, scroll: scroll, messenger: messenger),
+    ),
+  );
+}
 
 class _Revision extends StatefulWidget {
-  const _Revision({required this.items, required this.categorias});
+  const _Revision({
+    required this.items,
+    required this.categorias,
+    required this.scroll,
+    required this.messenger,
+  });
   final List<MovimientoPropuesto> items;
   final List<Categoria> categorias;
+  final ScrollController scroll;
+  final ScaffoldMessengerState messenger;
 
   @override
   State<_Revision> createState() => _RevisionState();
@@ -29,7 +52,10 @@ class _Revision extends StatefulWidget {
 
 class _RevisionState extends State<_Revision> {
   late final List<MovimientoPropuesto> _items = List.of(widget.items);
-  double? _tasa;
+
+  /// Se incrementa cuando una fila cambia un dato: solo el pie la escucha.
+  final _cambios = ValueNotifier<int>(0);
+  final _tasa = ValueNotifier<double?>(null);
 
   bool get _hayUsd => _items.any((m) => m.moneda == 'USD');
 
@@ -39,75 +65,119 @@ class _RevisionState extends State<_Revision> {
           (m.monto ?? 0) > 0 &&
           !m.porConfirmar &&
           (m.tipo != 'gasto' || m.categoriaId != null)) &&
-      (!_hayUsd || (_tasa ?? 0) > 0);
+      (!_hayUsd || (_tasa.value ?? 0) > 0);
 
   @override
   void initState() {
     super.initState();
     if (_hayUsd) {
       tasaUsdCop().then((t) {
-        if (mounted) setState(() => _tasa = t);
+        if (mounted) _tasa.value = t;
       });
     }
   }
 
+  @override
+  void dispose() {
+    _cambios.dispose();
+    _tasa.dispose();
+    super.dispose();
+  }
+
+  bool _guardando = false;
+
   Future<void> _guardar() async {
-    await db.batch((b) => b.insertAll(db.gastos, [
-          for (final m in _items)
-            GastosCompanion.insert(
-              tipo: m.tipo,
-              descripcion: m.descripcion.isEmpty
-                  ? (widget.categorias.where((c) => c.id == m.categoriaId).firstOrNull?.nombre ??
-                      (m.tipo == 'ingreso' ? 'Ingreso' : 'Ahorro'))
-                  : m.descripcion,
-              montoOriginal: m.monto!,
-              moneda: Value(m.moneda),
-              tasaACop: Value(m.moneda == 'USD' ? _tasa! : 1.0),
-              montoCop: m.moneda == 'USD' ? aCop(m.monto!, _tasa!) : m.monto!,
-              categoriaId: Value(m.categoriaId),
-              fecha: m.fecha,
-            ),
-        ]));
+    if (_guardando) return;
+    _guardando = true;
+    try {
+      await _guardarTodo();
+    } catch (_) {
+      _guardando = false;
+      widget.messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(const SnackBar(content: Text('No pude guardar. Intenta de nuevo.')));
+    }
+  }
+
+  Future<void> _guardarTodo() async {
+    final tasa = _tasa.value;
+    final n = _items.length;
+    await repo.guardarGastos([
+      for (final m in _items)
+        GastosCompanion.insert(
+          tipo: m.tipo,
+          descripcion: m.descripcion.isEmpty
+              ? (widget.categorias.where((c) => c.id == m.categoriaId).firstOrNull?.nombre ??
+                  (m.tipo == 'ingreso' ? 'Ingreso' : 'Ahorro'))
+              : m.descripcion,
+          montoOriginal: m.monto!,
+          moneda: Value(m.moneda),
+          tasaACop: Value(m.moneda == 'USD' ? tasa! : 1.0),
+          montoCop: m.moneda == 'USD' ? aCop(m.monto!, tasa!) : m.monto!,
+          categoriaId: Value(m.categoriaId),
+          fecha: m.fecha,
+        ),
+    ]);
+    Haptica.confirmar();
+    widget.messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+          content: Text(n == 1 ? 'Movimiento guardado' : '$n movimientos guardados')));
     if (mounted) Navigator.pop(context);
+  }
+
+  void _quitar(MovimientoPropuesto m) {
+    Haptica.alerta();
+    setState(() => _items.remove(m));
+    _cambios.value++;
+    if (_items.isEmpty) Navigator.pop(context);
   }
 
   @override
   Widget build(BuildContext context) {
     final tema = Theme.of(context);
-    return Padding(
-      padding: EdgeInsets.fromLTRB(20, 16, 20, 16 + MediaQuery.viewInsetsOf(context).bottom),
+    return HojaBase(
+      scroll: false,
       child: Column(
-        mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text('Esto entendí', style: tema.textTheme.titleLarge),
           Text('Revisa y corrige antes de guardar.', style: tema.textTheme.bodySmall),
-          const SizedBox(height: 8),
-          Flexible(
+          const SizedBox(height: Espacio.sm),
+          Expanded(
             child: ListView(
-              shrinkWrap: true,
+              controller: widget.scroll,
               children: [
                 for (final m in _items)
-                  _Tarjeta(
+                  _FilaPropuesta(
                     key: ObjectKey(m),
                     m: m,
                     categorias: widget.categorias,
-                    onCambio: () => setState(() {}),
-                    onBorrar: () => setState(() => _items.remove(m)),
+                    onCambio: () => _cambios.value++,
+                    onBorrar: () => _quitar(m),
                   ),
               ],
             ),
           ),
-          if (_hayUsd && (_tasa ?? 0) <= 0)
-            Padding(
-              padding: const EdgeInsets.only(top: 8),
-              child: Text('Falta la tasa USD → COP. Conéctate a internet para cargarla.',
-                  style: TextStyle(color: tema.colorScheme.error)),
+          ListenableBuilder(
+            listenable: Listenable.merge([_cambios, _tasa]),
+            builder: (_, _) => Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (_hayUsd && (_tasa.value ?? 0) <= 0)
+                  Padding(
+                    padding: const EdgeInsets.only(top: Espacio.sm),
+                    child: Text('Falta la tasa USD → COP. Conéctate a internet para cargarla.',
+                        style: tema.textTheme.bodyMedium
+                            ?.copyWith(color: tema.colorScheme.error)),
+                  ),
+                const SizedBox(height: Espacio.md),
+                FilledButton(
+                  onPressed: _valido ? _guardar : null,
+                  child: Text(_items.length == 1 ? 'Guardar' : 'Guardar ${_items.length}'),
+                ),
+              ],
             ),
-          const SizedBox(height: 12),
-          FilledButton(
-            onPressed: _valido ? _guardar : null,
-            child: Text(_items.length == 1 ? 'Guardar' : 'Guardar ${_items.length}'),
           ),
         ],
       ),
@@ -115,8 +185,8 @@ class _RevisionState extends State<_Revision> {
   }
 }
 
-class _Tarjeta extends StatelessWidget {
-  const _Tarjeta({
+class _FilaPropuesta extends StatefulWidget {
+  const _FilaPropuesta({
     super.key,
     required this.m,
     required this.categorias,
@@ -128,134 +198,164 @@ class _Tarjeta extends StatelessWidget {
   final VoidCallback onCambio;
   final VoidCallback onBorrar;
 
+  @override
+  State<_FilaPropuesta> createState() => _FilaPropuestaState();
+}
+
+class _FilaPropuestaState extends State<_FilaPropuesta> {
+  MovimientoPropuesto get m => widget.m;
+
+  late final _desc = TextEditingController(text: m.descripcion);
+  late final _monto =
+      TextEditingController(text: m.monto == null ? '' : montoATexto(m.monto!, m.moneda));
+  late bool _abierta =
+      m.porConfirmar || (m.monto ?? 0) <= 0 || (m.tipo == 'gasto' && m.categoriaId == null);
+
   bool get _usd => m.moneda == 'USD';
 
-  String get _montoTexto {
-    final v = m.monto;
-    if (v == null) return '';
-    return _usd ? '${v ~/ 100},${(v % 100).toString().padLeft(2, '0')}' : '$v';
+  @override
+  void dispose() {
+    _desc.dispose();
+    _monto.dispose();
+    super.dispose();
   }
 
-  String get _fechaTexto {
-    final hoy = DateUtils.dateOnly(DateTime.now());
-    final dia = DateUtils.dateOnly(m.fecha);
-    final etiqueta = dia == hoy
-        ? 'Hoy'
-        : dia == hoy.subtract(const Duration(days: 1))
-            ? 'Ayer'
-            : DateFormat('d MMM', 'es_CO').format(m.fecha);
-    return '$etiqueta · ${DateFormat.Hm().format(m.fecha)}';
+  void _cambio(VoidCallback f) {
+    setState(f);
+    widget.onCambio();
   }
 
-  Future<void> _elegirFecha(BuildContext context) async {
-    final d = await showDatePicker(
-      context: context,
-      initialDate: m.fecha,
-      firstDate: DateTime(2020),
-      lastDate: DateTime.now().add(const Duration(days: 1)),
-    );
-    if (d == null || !context.mounted) return;
-    final t = await showTimePicker(context: context, initialTime: TimeOfDay.fromDateTime(m.fecha));
-    if (t == null) return;
-    m.fecha = DateTime(d.year, d.month, d.day, t.hour, t.minute);
-    onCambio();
+  Future<void> _elegirFecha() async {
+    final f = await elegirFechaHora(context, m.fecha);
+    if (f != null) _cambio(() => m.fecha = f);
   }
 
   @override
   Widget build(BuildContext context) {
     final tema = Theme.of(context);
-    final etiquetaTipo = switch (m.tipo) { 'ingreso' => 'Ingreso', 'ahorro' => 'Ahorro', _ => null };
+    final etiquetaTipo =
+        switch (m.tipo) { 'ingreso' => 'Ingreso', 'ahorro' => 'Ahorro', _ => null };
     return Card(
       elevation: 0,
       color: m.porConfirmar ? tema.colorScheme.errorContainer : tema.colorScheme.surfaceContainerLow,
-      margin: const EdgeInsets.symmetric(vertical: 6),
+      margin: const EdgeInsets.symmetric(vertical: Espacio.xs + 2),
+      clipBehavior: Clip.antiAlias,
       child: Padding(
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.all(Espacio.md),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             if (m.deFoto)
-              Row(children: [
-                Icon(Icons.document_scanner, size: 14, color: tema.colorScheme.primary),
-                const SizedBox(width: 4),
-                Text('leído de la foto',
-                    style: tema.textTheme.labelSmall?.copyWith(color: tema.colorScheme.primary)),
-              ]),
-            Row(children: [
-              Expanded(
-                child: TextFormField(
-                  initialValue: m.descripcion,
-                  textCapitalization: TextCapitalization.sentences,
-                  decoration: InputDecoration(
-                    hintText: 'Descripción',
-                    prefixText: etiquetaTipo == null ? null : '$etiquetaTipo · ',
-                  ),
-                  onChanged: (v) => m.descripcion = v.trim(),
-                ),
+              Padding(
+                padding: const EdgeInsets.only(bottom: Espacio.xs),
+                child: Row(children: [
+                  Icon(Icons.document_scanner, size: 14, color: tema.colorScheme.primary),
+                  const SizedBox(width: Espacio.xs),
+                  Text('leído de la foto',
+                      style: tema.textTheme.labelSmall?.copyWith(color: tema.colorScheme.primary)),
+                ]),
               ),
-              IconButton(onPressed: onBorrar, icon: const Icon(Icons.close), tooltip: 'Quitar'),
-            ]),
-            Row(children: [
-              SizedBox(
-                width: 150,
-                child: TextFormField(
-                  initialValue: _montoTexto,
-                  keyboardType: TextInputType.numberWithOptions(decimal: _usd),
-                  inputFormatters: [
-                    _usd
-                        ? FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]'))
-                        : FilteringTextInputFormatter.digitsOnly,
-                  ],
-                  decoration: InputDecoration(
-                    prefixText: _usd ? r'US$ ' : r'$ ',
-                    helperText: (m.monto ?? 0) > 0 ? formatear(m.monto!, m.moneda) : 'Falta el monto',
-                  ),
-                  onChanged: (v) {
-                    m.monto = _usd ? parsearCentavos(v) : int.tryParse(v);
-                    m.porConfirmar = false; // si lo tocó, ya lo revisó
-                    onCambio();
-                  },
-                ),
-              ),
-              const Spacer(),
-              TextButton.icon(
-                onPressed: () => _elegirFecha(context),
-                icon: const Icon(Icons.calendar_today, size: 16),
-                label: Text(_fechaTexto),
-              ),
-            ]),
-            if (m.tipo == 'gasto')
-              DropdownButton<int>(
-                value: categorias.any((c) => c.id == m.categoriaId) ? m.categoriaId : null,
-                hint: const Text('Categoría'),
-                isExpanded: true,
-                items: [
-                  for (final c in categorias) DropdownMenuItem(value: c.id, child: Text(c.nombre)),
-                ],
-                onChanged: (id) {
-                  m.categoriaId = id;
-                  onCambio();
-                },
-              ),
-            if (m.porConfirmar)
-              Row(children: [
-                Expanded(
-                  child: Text(
-                    '¿Seguro que son ${formatear(m.monto!, 'COP')}? Si querías decir miles, corrígelo.',
-                    style: tema.textTheme.bodySmall,
-                  ),
-                ),
-                TextButton(
-                  onPressed: () {
-                    m.porConfirmar = false;
-                    onCambio();
-                  },
-                  child: const Text('Está bien'),
-                ),
-              ]),
+            _abierta ? _editor(tema, etiquetaTipo) : _resumen(tema, etiquetaTipo),
           ],
         ),
       ),
     );
+  }
+
+  Widget _resumen(ThemeData tema, String? etiquetaTipo) {
+    final cat = widget.categorias.where((c) => c.id == m.categoriaId).firstOrNull;
+    final titulo = m.descripcion.isEmpty ? (cat?.nombre ?? etiquetaTipo ?? 'Sin descripción') : m.descripcion;
+    return InkWell(
+      onTap: () => setState(() => _abierta = true),
+      child: Row(children: [
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(titulo, style: tema.textTheme.titleSmall, maxLines: 1, overflow: TextOverflow.ellipsis),
+            const SizedBox(height: Espacio.xs),
+            Wrap(spacing: Espacio.sm, crossAxisAlignment: WrapCrossAlignment.center, children: [
+              if (m.tipo == 'gasto')
+                Chip(
+                  avatar: IconoCategoria(cat, tamano: 18),
+                  label: Text(cat?.nombre ?? 'Sin categoría'),
+                  visualDensity: VisualDensity.compact,
+                  labelStyle: tema.textTheme.labelSmall,
+                )
+              else
+                Text(etiquetaTipo!, style: tema.textTheme.labelMedium),
+              Text(etiquetaFecha(m.fecha), style: tema.textTheme.bodySmall),
+            ]),
+          ]),
+        ),
+        const SizedBox(width: Espacio.sm),
+        Text((m.monto ?? 0) > 0 ? formatear(m.monto!, m.moneda) : 'Sin monto',
+            style: tema.textTheme.monto),
+      ]),
+    );
+  }
+
+  Widget _editor(ThemeData tema, String? etiquetaTipo) {
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Row(children: [
+        Expanded(
+          child: TextField(
+            controller: _desc,
+            textCapitalization: TextCapitalization.sentences,
+            textInputAction: TextInputAction.next,
+            decoration: InputDecoration(
+              hintText: 'Descripción',
+              prefixText: etiquetaTipo == null ? null : '$etiquetaTipo · ',
+            ),
+            onChanged: (v) => m.descripcion = v.trim(),
+          ),
+        ),
+        IconButton(onPressed: widget.onBorrar, icon: const Icon(Icons.close), tooltip: 'Quitar'),
+      ]),
+      CampoMonto(
+        controller: _monto,
+        moneda: m.moneda,
+        textInputAction: TextInputAction.done,
+        helperText: (m.monto ?? 0) > 0 ? formatear(m.monto!, m.moneda) : 'Falta el monto',
+        onChanged: (v) => _cambio(() {
+          m.monto = _usd ? parsearCentavos(v) : int.tryParse(v);
+          m.porConfirmar = false; // si lo tocó, ya lo revisó
+        }),
+      ),
+      if (m.tipo == 'gasto') ...[
+        const SizedBox(height: Espacio.sm),
+        SelectorCategoria(
+          categorias: widget.categorias,
+          seleccionada: m.categoriaId,
+          onCambio: (id) => _cambio(() => m.categoriaId = id),
+        ),
+      ],
+      Align(
+        alignment: Alignment.centerRight,
+        child: TextButton.icon(
+          onPressed: _elegirFecha,
+          icon: const Icon(Icons.calendar_today, size: 16),
+          label: Text(etiquetaFecha(m.fecha)),
+        ),
+      ),
+      if (m.porConfirmar)
+        Row(children: [
+          Expanded(
+            child: Text(
+              '¿Seguro que son ${formatear(m.monto ?? 0, 'COP')}? Si querías decir miles, corrígelo.',
+              style: tema.textTheme.bodySmall,
+            ),
+          ),
+          TextButton(
+            onPressed: () => _cambio(() => m.porConfirmar = false),
+            child: const Text('Está bien'),
+          ),
+        ]),
+      Align(
+        alignment: Alignment.centerRight,
+        child: TextButton(
+          onPressed: () => setState(() => _abierta = false),
+          child: const Text('Listo'),
+        ),
+      ),
+    ]);
   }
 }

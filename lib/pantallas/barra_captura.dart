@@ -1,55 +1,70 @@
 import 'package:flutter/material.dart';
 
+import '../tema/espacio.dart';
+import '../tema/tema.dart';
 import 'captura_rapida.dart';
 import 'entrada_ia.dart';
 
-/// Barra de captura persistente sobre la navegación (RF-06).
+/// Barra de captura persistente sobre la navegación (RF-06). `visible` la oculta al bajar el scroll.
 class BarraCaptura extends StatelessWidget {
-  const BarraCaptura({super.key});
+  const BarraCaptura({super.key, this.visible = true});
+
+  final bool visible;
 
   @override
   Widget build(BuildContext context) {
     final tema = Theme.of(context);
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
-      child: Material(
-        elevation: 2,
-        borderRadius: BorderRadius.circular(28),
-        color: tema.colorScheme.surfaceContainerHigh,
-        child: Row(
-          children: [
-            IconButton(
-              onPressed: () => abrirDictado(context),
-              icon: const Icon(Icons.mic),
-              tooltip: 'Dictar un gasto',
-            ),
-            Expanded(
-              child: InkWell(
-                onTap: () => abrirDictado(context),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 14),
-                  child: Text('dicta un gasto', style: tema.textTheme.bodyMedium),
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 200),
+      alignment: Alignment.topCenter,
+      child: visible
+          ? Padding(
+              padding: const EdgeInsets.fromLTRB(Espacio.md, Espacio.xs, Espacio.md, Espacio.sm),
+              child: Material(
+                elevation: 0,
+                color: tema.colorScheme.surfaceContainerHigh,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(Radios.lg),
+                  side: BorderSide(color: tema.colorScheme.outlineVariant),
                 ),
+                clipBehavior: Clip.antiAlias,
+                child: Row(children: [
+                  Expanded(
+                    child: InkWell(
+                      onTap: () => abrirDictado(context),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: Espacio.lg, vertical: Espacio.md),
+                        child: Row(children: [
+                          const Icon(Icons.mic),
+                          const SizedBox(width: Espacio.md),
+                          Text('Dicta un gasto', style: tema.textTheme.bodyMedium),
+                        ]),
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: () => abrirCaptura(context),
+                    icon: const Icon(Icons.add),
+                    tooltip: 'Nuevo movimiento',
+                  ),
+                  PopupMenuButton<VoidCallback>(
+                    tooltip: 'Más formas de agregar',
+                    onSelected: (f) => f(),
+                    itemBuilder: (_) => [
+                      PopupMenuItem(
+                        value: () => abrirTexto(context),
+                        child: const Text('Escribir varios gastos'),
+                      ),
+                      PopupMenuItem(
+                        value: () => abrirRecibo(context),
+                        child: const Text('Foto de un recibo'),
+                      ),
+                    ],
+                  ),
+                ]),
               ),
-            ),
-            IconButton(
-              onPressed: () => abrirTexto(context),
-              icon: const Icon(Icons.keyboard),
-              tooltip: 'Escribir varios gastos',
-            ),
-            IconButton(
-              onPressed: () => abrirRecibo(context),
-              icon: const Icon(Icons.document_scanner),
-              tooltip: 'Foto de un recibo',
-            ),
-            IconButton(
-              onPressed: () => abrirCaptura(context),
-              icon: const Icon(Icons.add),
-              tooltip: 'Nuevo movimiento',
-            ),
-          ],
-        ),
-      ),
+            )
+          : const SizedBox(width: double.infinity),
     );
   }
 }

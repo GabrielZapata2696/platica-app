@@ -22,4 +22,10 @@ void main() {
     expect(const EstadoTope(100, 100).excedido, isFalse);
     expect(const EstadoTope(0, 100).progreso, 0.0);
   });
+  test('cerca: desde 80% del tope y sin excederlo', () {
+    expect(const EstadoTope(79, 100).cerca, isFalse);
+    expect(const EstadoTope(80, 100).cerca, isTrue);
+    expect(const EstadoTope(100, 100).cerca, isTrue);
+    expect(const EstadoTope(101, 100).cerca, isFalse);
+  });
 }

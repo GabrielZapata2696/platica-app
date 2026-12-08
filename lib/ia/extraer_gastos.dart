@@ -26,6 +26,12 @@ Future<void> borrarClave() => _almacen.delete(key: 'gemini_key');
 
 const _modelos = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
 
+/// Modelo elegido en ajustes (si hay) seguido de los de respaldo.
+Future<List<String>> modelosGemini() async => [
+  ?await db.leerAjuste('modelo_ia'),
+  ..._modelos,
+];
+
 /// Error legible para mostrar tal cual en pantalla.
 class IaError implements Exception {
   IaError(this.mensaje);
@@ -58,8 +64,11 @@ class MovimientoPropuesto {
 
 /// Única puerta a la IA: texto libre → movimientos propuestos.
 /// Para cambiar de proveedor solo se reemplaza esta función.
-Future<List<MovimientoPropuesto>> extraerGastos(String texto, List<Categoria> categorias,
-    {Uint8List? imagen}) async {
+Future<List<MovimientoPropuesto>> extraerGastos(
+  String texto,
+  List<Categoria> categorias, {
+  Uint8List? imagen,
+}) async {
   final clave = await leerClave();
   if (clave == null || clave.isEmpty) {
     throw IaError('Falta la clave de Gemini. Pégala en la pestaña Cuenta.');
@@ -72,23 +81,29 @@ Future<List<MovimientoPropuesto>> extraerGastos(String texto, List<Categoria> ca
   final cuerpo = jsonEncode({
     'systemInstruction': {
       'parts': [
-        {'text': _instrucciones(ahora, categorias)}
-      ]
+        {'text': _instrucciones(ahora, categorias)},
+      ],
     },
     'contents': [
       {
         'role': 'user',
         'parts': imagen == null
             ? [
-                {'text': normalizarMontos(texto)}
+                {'text': normalizarMontos(texto)},
               ]
             : [
                 {
-                  'inlineData': {'mimeType': mimeDe(imagen), 'data': base64Encode(imagen)}
+                  'inlineData': {
+                    'mimeType': mimeDe(imagen),
+                    'data': base64Encode(imagen),
+                  },
                 },
-                {'text': 'Esta es la foto de un recibo o factura. Extrae el gasto.'}
+                {
+                  'text':
+                      'Esta es la foto de un recibo o factura. Extrae el gasto.',
+                },
               ],
-      }
+      },
     ],
     'generationConfig': {
       'responseMimeType': 'application/json',
@@ -97,14 +112,31 @@ Future<List<MovimientoPropuesto>> extraerGastos(String texto, List<Categoria> ca
     },
   });
 
+  return parsearRespuesta(
+    await llamarGemini(cuerpo, clave, modelos),
+    categorias,
+    ahora,
+  );
+}
+
+/// Una sola llamada a Gemini con respaldo entre modelos y errores legibles. Devuelve el cuerpo 200.
+/// La comparten la extracción de gastos y el asistente.
+Future<String> llamarGemini(
+  String cuerpo,
+  String clave,
+  List<String> modelos,
+) async {
   final cliente = HttpClient()..connectionTimeout = const Duration(seconds: 10);
   try {
     var estado = 0;
     var respuesta = '';
     for (final modelo in modelos) {
       try {
-        final req = await cliente.postUrl(Uri.parse(
-            'https://generativelanguage.googleapis.com/v1beta/models/$modelo:generateContent'));
+        final req = await cliente.postUrl(
+          Uri.parse(
+            'https://generativelanguage.googleapis.com/v1beta/models/$modelo:generateContent',
+          ),
+        );
         req.headers
           ..set('x-goog-api-key', clave)
           ..contentType = ContentType.json;
@@ -121,14 +153,19 @@ Future<List<MovimientoPropuesto>> extraerGastos(String texto, List<Categoria> ca
     }
     switch (estado) {
       case 200:
-        return parsearRespuesta(respuesta, categorias, ahora);
+        return respuesta;
       case 429:
         throw IaError(
-            'Se acabó la cuota gratuita de Gemini por ahora. Anótalo a mano o intenta en un rato.');
+          'Se acabó la cuota gratuita de Gemini por ahora. Anótalo a mano o intenta en un rato.',
+        );
       case 400 || 401 || 403 when respuesta.contains('API key'):
-        throw IaError('La clave de Gemini no es válida. Revísala en la pestaña Cuenta.');
+        throw IaError(
+          'La clave de Gemini no es válida. Revísala en la pestaña Cuenta.',
+        );
       case 503 || 504:
-        throw IaError('Gemini está saturado en este momento. Intenta de nuevo en unos segundos.');
+        throw IaError(
+          'Gemini está saturado en este momento. Intenta de nuevo en unos segundos.',
+        );
       default:
         throw IaError('Gemini respondió con error $estado. Intenta de nuevo.');
     }
@@ -141,10 +178,18 @@ Future<List<MovimientoPropuesto>> extraerGastos(String texto, List<Categoria> ca
 
 /// Tipo de imagen por sus primeros bytes; JPEG si no reconoce otro.
 String mimeDe(Uint8List b) {
-  if (b.length > 3 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) {
+  if (b.length > 3 &&
+      b[0] == 0x89 &&
+      b[1] == 0x50 &&
+      b[2] == 0x4E &&
+      b[3] == 0x47) {
     return 'image/png';
   }
-  if (b.length > 11 && b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50) {
+  if (b.length > 11 &&
+      b[8] == 0x57 &&
+      b[9] == 0x45 &&
+      b[10] == 0x42 &&
+      b[11] == 0x50) {
     return 'image/webp';
   }
   return 'image/jpeg';
@@ -152,31 +197,46 @@ String mimeDe(Uint8List b) {
 
 /// Convierte la respuesta cruda de Gemini en movimientos. Pura, para poder probarla.
 List<MovimientoPropuesto> parsearRespuesta(
-    String respuestaJson, List<Categoria> categorias, DateTime ahora) {
+  String respuestaJson,
+  List<Categoria> categorias,
+  DateTime ahora,
+) {
   try {
-    final partes = jsonDecode(respuestaJson)['candidates'][0]['content']['parts'] as List;
+    final partes =
+        jsonDecode(respuestaJson)['candidates'][0]['content']['parts'] as List;
     final salida = partes.map((p) => p['text'] ?? '').join();
     final lista = jsonDecode(salida)['movimientos'] as List;
     return [
-      for (final m in lista) _movimiento(m as Map<String, dynamic>, categorias, ahora)
+      for (final m in lista)
+        _movimiento(m as Map<String, dynamic>, categorias, ahora),
     ];
   } on IaError {
     rethrow;
   } catch (_) {
-    throw IaError('Gemini no devolvió un resultado que pueda leer. Intenta de nuevo.');
+    throw IaError(
+      'Gemini no devolvió un resultado que pueda leer. Intenta de nuevo.',
+    );
   }
 }
 
-MovimientoPropuesto _movimiento(Map<String, dynamic> m, List<Categoria> cats, DateTime ahora) {
-  final tipo = const ['gasto', 'ingreso', 'ahorro'].contains(m['tipo']) ? m['tipo'] as String : 'gasto';
+MovimientoPropuesto _movimiento(
+  Map<String, dynamic> m,
+  List<Categoria> cats,
+  DateTime ahora,
+) {
+  final tipo = const ['gasto', 'ingreso', 'ahorro'].contains(m['tipo'])
+      ? m['tipo'] as String
+      : 'gasto';
   final moneda = m['moneda'] == 'USD' ? 'USD' : 'COP';
   final bruto = m['monto'] as num?;
-  final monto = bruto == null ? null : (moneda == 'USD' ? (bruto * 100).round() : bruto.round());
+  final monto = bruto == null
+      ? null
+      : (moneda == 'USD' ? (bruto * 100).round() : bruto.round());
   final nombre = (m['categoria'] as String?)?.toLowerCase();
   final cat = tipo != 'gasto'
       ? null
       : cats.where((c) => c.nombre.toLowerCase() == nombre).firstOrNull ??
-          cats.where((c) => c.nombre == 'Otros').firstOrNull;
+            cats.where((c) => c.nombre == 'Otros').firstOrNull;
   return MovimientoPropuesto(
     tipo: tipo,
     descripcion: ((m['descripcion'] as String?) ?? '').trim(),
@@ -203,7 +263,10 @@ DateTime _fecha(Object? f, Object? h, DateTime ahora) {
 }
 
 String _instrucciones(DateTime ahora, List<Categoria> categorias) {
-  final cuando = DateFormat("EEEE d 'de' MMMM 'de' y, HH:mm", 'es_CO').format(ahora);
+  final cuando = DateFormat(
+    "EEEE d 'de' MMMM 'de' y, HH:mm",
+    'es_CO',
+  ).format(ahora);
   final cats = categorias.map((c) => c.nombre).join(', ');
   return '''
 Eres el asistente de una app de control de gastos personales en Colombia.
@@ -233,13 +296,13 @@ const _esquema = {
         'properties': {
           'tipo': {
             'type': 'STRING',
-            'enum': ['gasto', 'ingreso', 'ahorro']
+            'enum': ['gasto', 'ingreso', 'ahorro'],
           },
           'descripcion': {'type': 'STRING'},
           'monto': {'type': 'NUMBER', 'nullable': true},
           'moneda': {
             'type': 'STRING',
-            'enum': ['COP', 'USD']
+            'enum': ['COP', 'USD'],
           },
           'categoria': {'type': 'STRING', 'nullable': true},
           'fecha': {'type': 'STRING', 'nullable': true},
